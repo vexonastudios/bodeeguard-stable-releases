@@ -14,10 +14,14 @@ $state = $root + '.InstallState'
 try {
   if ((Test-Path $root) -or (Get-Service BodeeGuardCloudGuardian -ErrorAction SilentlyContinue)) { throw 'Fresh VM already contains BodeeGuard' }
   $file = Join-Path $env:RUNNER_TEMP ("BodeeGuard-Cloud-Child-Setup-" + $env:BG_VERSION + '.exe')
-  $url = ('https://bodeeguard-cloud-assets.james-7f8.workers.dev/v1/updates/' + $env:BG_CHANNEL + '/') + [IO.Path]::GetFileName($file)
-  Invoke-WebRequest -UseBasicParsing -Uri $url -UserAgent 'BodeeGuard-ReleaseVerifier/1.0' -OutFile $file -TimeoutSec 180
+  # Isolated private candidate. Only the machine-test key is available to this step.
+  if ($env:BG_VERSION -ne '1.2.369' -or $env:BG_CHANNEL -ne 'stable' -or $env:BG_CANDIDATE_KEY -cnotmatch '^[a-f0-9]{48}$') { throw 'Missing private candidate' }
+  $url = 'https://bodeeguard-preview-369.james-7f8.workers.dev/vm/' + [IO.Path]::GetFileName($file)
+  try {
+    Invoke-WebRequest -UseBasicParsing -Uri $url -UserAgent 'BodeeGuard-ReleaseVerifier/1.0' -Headers @{Authorization=('Bearer ' + $env:BG_CANDIDATE_KEY)} -MaximumRedirection 0 -OutFile $file -TimeoutSec 180
+  } catch {throw 'Private candidate download failed'} finally {Remove-Item Env:BG_CANDIDATE_KEY -ErrorAction SilentlyContinue}
   if ((Get-Item $file).Length -ne $receipt.size -or (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $receipt.sha256) { throw 'Downloaded installer differs from exact build receipt' }
-  Write-Host 'Verified exact public installer bytes.'
+  Write-Host 'Verified exact private installer bytes.'
 
   # Use a separate standard-user desktop. The hosted console belongs to the
   # administrative runner; opening the app here models its Start-menu launch.
@@ -106,6 +110,27 @@ public static class BgWindow {
   Register-ScheduledTask -TaskName 'BodeeGuardAcceptanceOpenApp' -Action $launchAction -Principal $launchPrincipal -Force | Out-Null
   Write-Host 'Standard-user desktop ready; beginning actual setup wizard.'
 
+  # Check only BodeeGuard-created records on this disposable machine.
+  # A launch as the installing admin can hide an owner mismatch with SYSTEM.
+  function Assert-BodeeGuardMachineRecord([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    $trusted = @('S-1-5-18','S-1-5-32-544')
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sid).Value -notin $trusted) {
+      throw 'Setup record has an unexpected owner or inherited permissions'
+    }
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $grants = @($acl.GetAccessRules($true,$true,$sid))
+    foreach ($principal in $trusted) {
+      $matchesForPrincipal = @($grants | Where-Object {
+        $_.IdentityReference.Value -eq $principal -and $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq $full
+      })
+      if ($matchesForPrincipal.Count -ne 1) { throw 'Missing setup record access for Windows or Administrators' }
+    }
+    if ($grants.Count -ne 2) { throw 'Unexpected access to a private setup record' }
+  }
+
+  $script:previousSetupReport = $null
   function Invoke-Installer([string]$stage) {
     # GUI installer; /S is reserved for authentic signed automatic-update tickets.
     $proc=Start-Process -FilePath $file -PassThru -WindowStyle Hidden
@@ -156,8 +181,18 @@ public static class BgWindow {
     if ($app.Path -ne (Join-Path $root 'BodeeGuard Cloud Child.exe') -or $app.SessionId -ne $desktopSession) { throw "$stage wrong app/session" }
     $windowsProductVersion=(Get-Item $app.Path).VersionInfo.ProductVersion
     if ($windowsProductVersion -ne $env:BG_VERSION -and $windowsProductVersion -ne ($env:BG_VERSION + '.0')) { throw "$stage wrong installed version: $windowsProductVersion" }
+    $referencePath = Join-Path $state 'diagnostic-reference.json'
+    foreach ($record in @($commits[0].FullName, $healthFile, $referencePath, (Join-Path $state 'install.lock'))) {
+      Assert-BodeeGuardMachineRecord $record
+    }
+    $diagnostic = Get-Content -LiteralPath $referencePath -Raw | ConvertFrom-Json
+    if ($diagnostic.code -ne 'setup_completed' -or $diagnostic.stage -ne 'installer-0' -or
+        $diagnostic.version -ne $env:BG_VERSION -or $diagnostic.id -notmatch '^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$' -or
+        $diagnostic.id -eq $script:previousSetupReport) { throw "$stage missing or stale setup diagnostic" }
+    $script:previousSetupReport = $diagnostic.id
+    Write-Host "$stage verified private machine records and a new setup diagnostic."
     $installedVersion=$env:BG_VERSION
-    $entry=@{name=$stage;status='passed';installerExitCode=$proc.ExitCode;service='Running';applicationHealth='confirmed';standardUser=$true;launchMode='standard-user-start-menu';installedVersion=$installedVersion;windowsProductVersion=$windowsProductVersion;buttons=$clicked;transactionId=$journal.id}
+    $entry=@{name=$stage;status='passed';installerExitCode=$proc.ExitCode;service='Running';applicationHealth='confirmed';standardUser=$true;launchMode='standard-user-start-menu';privateSetupRecords='verified';freshSetupDiagnostic=$true;installedVersion=$installedVersion;windowsProductVersion=$windowsProductVersion;buttons=$clicked;transactionId=$journal.id}
     $receipt.checks+=$entry
     Write-Host "$stage installer committed and real app confirmed UI/storage/recovery health."
   }

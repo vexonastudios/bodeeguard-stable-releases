@@ -29,6 +29,7 @@ jobs:
       - name: Run the exact parent installer on a disposable Windows VM
         shell: powershell
         env:
+          BG_CANDIDATE_KEY: ${{ secrets.BG_INSTALLER_369_VM }}
           BG_CHANNEL: ${{ inputs.channel }}
           BG_VERSION: ${{ inputs.version }}
           BG_EXPECTED_SHA: ${{ inputs.sha256 }}
