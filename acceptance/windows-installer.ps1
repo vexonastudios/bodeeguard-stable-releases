@@ -4,7 +4,10 @@ $ProgressPreference = 'SilentlyContinue'
 if (!$env:BG_CHANNEL) { $env:BG_CHANNEL='stable' }
 if ($env:BG_CHANNEL -notin @('stable','test')) { throw 'Invalid release channel' }
 Set-StrictMode -Version Latest
-if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'vexonastudios/bodeeguard-stable-releases') { throw 'Disposable GitHub-hosted release VM required' }
+$lab = $env:GITHUB_REPOSITORY -eq 'vexonastudios/bodee-guard' -and $env:BG_INSTALLER_LAB -eq 'private-validation'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    (!$lab -and $env:GITHUB_REPOSITORY -ne 'vexonastudios/bodeeguard-stable-releases')) { throw 'Disposable GitHub-hosted release VM required' }
+if ($lab -and ($env:BG_CHANNEL -ne 'test' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch')) { throw 'Private lab requires a manual validation run' }
 if ($env:BG_VERSION -notmatch '^\d{1,5}\.\d{1,5}\.\d{1,5}$' -or $env:BG_EXPECTED_SHA -notmatch '^[a-f0-9]{64}$' -or $env:BG_EXPECTED_SIZE -notmatch '^\d{4,9}$') { throw 'Invalid artifact identity' }
 $out = Join-Path $env:GITHUB_WORKSPACE 'acceptance-output'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
@@ -17,6 +20,10 @@ $secondary = $env:BG_PROFILE -eq 'spaced-profile-2025'
 $receipt.profile = $env:BG_PROFILE
 $receipt.windowsBuild = [int]$os.BuildNumber
 $receipt.workflowCommit = $env:GITHUB_SHA
+if ($lab) {
+  $receipt.purpose = 'bodeeguard-private-installer-rehearsal'
+  $receipt.runUrl = "https://github.com/vexonastudios/bodee-guard/actions/runs/$env:GITHUB_RUN_ID"
+}
 $receipt.runAttempt = [int]$env:GITHUB_RUN_ATTEMPT
 $receipt.limitations = @('Disposable Windows Server VM without consumer UAC. Desktop Windows, physical hardware, pairing, reboot and automatic updates require separate tests.')
 $root = Join-Path $env:ProgramFiles 'BodeeGuard Cloud Child'
@@ -24,10 +31,19 @@ $state = $root + '.InstallState'
 try {
   if ((Test-Path $root) -or (Get-Service BodeeGuardCloudGuardian -ErrorAction SilentlyContinue)) { throw 'Fresh VM already contains BodeeGuard' }
   $file = Join-Path $env:RUNNER_TEMP ("BodeeGuard-Cloud-Child-Setup-" + $env:BG_VERSION + '.exe')
-  $url = ('https://bodeeguard-cloud-assets.james-7f8.workers.dev/v1/updates/' + $env:BG_CHANNEL + '/') + [IO.Path]::GetFileName($file)
-  Invoke-WebRequest -UseBasicParsing -Uri $url -UserAgent 'BodeeGuard-ReleaseVerifier/1.0' -OutFile $file -TimeoutSec 180
+  if ($lab) {
+    $folder = Join-Path $env:RUNNER_TEMP 'private-candidate'
+    $candidate = Get-Content -LiteralPath (Join-Path $folder 'PRIVATE-VALIDATION-receipt.json') -Raw | ConvertFrom-Json
+    if ($candidate.purpose -ne 'bodeeguard-private-validation' -or $candidate.sourceCommit -ne $env:GITHUB_SHA -or
+        $candidate.fileName -notmatch '^BodeeGuard-PRIVATE-VALIDATION-[0-9.]+-[a-f0-9]{8}\.exe$' -or
+        $candidate.sha256 -ne $receipt.sha256 -or $candidate.version -ne $receipt.version) { throw 'Wrong private candidate' }
+    Copy-Item -LiteralPath (Join-Path $folder $candidate.fileName) -Destination $file
+  } else {
+    $url = ('https://bodeeguard-cloud-assets.james-7f8.workers.dev/v1/updates/' + $env:BG_CHANNEL + '/') + [IO.Path]::GetFileName($file)
+    Invoke-WebRequest -UseBasicParsing -Uri $url -UserAgent 'BodeeGuard-ReleaseVerifier/1.0' -OutFile $file -TimeoutSec 180
+  }
   if ((Get-Item $file).Length -ne $receipt.size -or (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $receipt.sha256) { throw 'Downloaded installer differs from exact build receipt' }
-  Write-Host 'Verified exact public installer bytes.'
+  Write-Host 'Verified exact installer bytes.'
 
   # Keep the intentional failure and other synthetic setup events off the live support service.
   Add-Content -LiteralPath "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`r`n127.0.0.1 guard-api.bodeebooks.com" -Encoding Ascii
@@ -251,7 +267,7 @@ public static class BgWindow {
     if (!$proc.HasExited) { throw "$stage installer timed out; no acceptance recorded" }
     $proc.WaitForExit()
     if ($expectFailure) {
-      if (!$sawFailure -or $proc.ExitCode -eq 0 -or (Test-Path (Join-Path $state 'active.json')) -or
+      if (!$sawFailure -or $proc.ExitCode -ne 1244 -or (Test-Path (Join-Path $state 'active.json')) -or
           (Get-Service BodeeGuardCloudGuardian -ErrorAction SilentlyContinue) -or
           (Test-Path (Join-Path $root 'BodeeGuard Cloud Child.exe')) -or
           @(Get-ChildItem -LiteralPath $state -Filter committed.json -Recurse).Count) { throw 'Blocked startup did not roll back cleanly' }
@@ -306,11 +322,16 @@ public static class BgWindow {
   Set-Content -LiteralPath $marker -Value 'synthetic acceptance work; preserve during repair'
   $markerHash=(Get-FileHash $marker).Hash
   # No enrolled/locked child exists. Stop only this disposable app before repair.
-  $closing = @(Get-Process -Name 'BodeeGuard Cloud Child' -ErrorAction SilentlyContinue)
-  $closing | Stop-Process -Force
-  foreach ($app in $closing) { if (!$app.WaitForExit(15000)) { throw 'Test app did not exit before repair' } }
-  Invoke-Installer 'same-version-repair'
-  if ((Get-FileHash $marker).Hash -ne $markerHash) { throw 'Repair changed synthetic saved work' }
+  # An intermittent installer crash on Server 2025 survived single-pass testing.
+  # Require every pass to succeed. Do not retry failures.
+  $repairs = if ($secondary) { 5 } else { 1 }
+  for ($attempt=1; $attempt -le $repairs; $attempt++) {
+    $closing = @(Get-Process -Name 'BodeeGuard Cloud Child' -ErrorAction SilentlyContinue)
+    $closing | Stop-Process -Force
+    foreach ($app in $closing) { if (!$app.WaitForExit(15000)) { throw 'Test app did not exit before repair' } }
+    Invoke-Installer 'same-version-repair'
+    if ((Get-FileHash $marker).Hash -ne $markerHash) { throw 'Repair changed synthetic saved work' }
+  }
   $receipt.checks+=@{name='repair-preserves-synthetic-work';status='passed'}
   $receipt.status='passed'
 } catch {
