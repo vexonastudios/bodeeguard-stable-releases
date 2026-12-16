@@ -221,14 +221,18 @@ public static class BgWindow {
         if ($message -and $dialog -ne [IntPtr]::Zero) {
           if ($message -notmatch "Support reference: $prefix" -or $message -notmatch 'Error code: 1244' -or $message -notmatch 'standard Windows account') { throw 'Setup did not show usable 1244 guidance and matching support reference' }
           $script:previousSetupReport = $diagnostic.id
+          # Close only the verified MB_OK dialog. A Windows error dialog
+          # need not expose the same control IDs as the NSIS wizard.
+          if (![BgWindow]::PostMessage($dialog,0x0010,[IntPtr]::Zero,[IntPtr]::Zero)) { throw 'Could not close verified setup error' }
           $sawFailure = $true
           Write-Host 'Verified visible 1244 account guidance and matching support reference.'
-          $okay=[BgWindow]::GetDlgItem($dialog,1)
-          if ($okay -eq [IntPtr]::Zero -or ![BgWindow]::PostMessage($dialog,0x111,[IntPtr]1,$okay)) { throw 'Could not dismiss verified setup error' }
         } elseif (++$dialogWatch -gt 24) { throw 'Expected 1244 dialog was missing' }
       }
       $window=[BgWindow]::SetupWindow($proc.Id)
       if ($window -ne [IntPtr]::Zero) {
+        if ($sawFailure -and [BgWindow]::IsWindowEnabled($window)) {
+          [BgWindow]::PostMessage($window,0x0010,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null
+        }
         $next=[BgWindow]::GetDlgItem($window,1)
         if ($next -ne [IntPtr]::Zero -and [BgWindow]::IsWindowEnabled($next)) {
           $text=[BgWindow]::Text($next)
