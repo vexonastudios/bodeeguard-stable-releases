@@ -8,7 +8,16 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 if ($env:BG_VERSION -notmatch '^\d{1,5}\.\d{1,5}\.\d{1,5}$' -or $env:BG_EXPECTED_SHA -notmatch '^[a-f0-9]{64}$' -or $env:BG_EXPECTED_SIZE -notmatch '^\d{4,9}$') { throw 'Invalid artifact identity' }
 $out = Join-Path $env:GITHUB_WORKSPACE 'acceptance-output'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-$receipt = [ordered]@{ schemaVersion=1; purpose='bodeeguard-real-installer-smoke'; channel=$env:BG_CHANNEL; version=$env:BG_VERSION; sha256=$env:BG_EXPECTED_SHA; size=[long]$env:BG_EXPECTED_SIZE; runUrl="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"; runnerImage=$env:ImageVersion; checkedAt=(Get-Date).ToUniversalTime().ToString('o'); status='failed'; checks=@(); limitations=@('Windows Server VM; Windows 10/11 physical hardware and reboot not covered','No household pairing, lesson or automatic-update claim','Hosted console belongs to the runner; app is opened in the standard user desktop, not by automatic console launch') }
+$receipt = [ordered]@{ schemaVersion=2; purpose='bodeeguard-real-installer-smoke'; channel=$env:BG_CHANNEL; version=$env:BG_VERSION; sha256=$env:BG_EXPECTED_SHA; size=[long]$env:BG_EXPECTED_SIZE; runUrl="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"; runnerImage=$env:ImageVersion; checkedAt=(Get-Date).ToUniversalTime().ToString('o'); status='failed'; checks=@() }
+$builds = @{ 'standard-2022' = 20348; 'spaced-profile-2025' = 26100; 'automatic-2022' = 20348 }
+$os = Get-CimInstance Win32_OperatingSystem
+if (!$builds.ContainsKey($env:BG_PROFILE) -or [int]$os.BuildNumber -ne $builds[$env:BG_PROFILE] -or $os.ProductType -ne 3) { throw 'Wrong Windows test image' }
+$automatic = $env:BG_PROFILE -eq 'automatic-2022'
+$receipt.profile = $env:BG_PROFILE
+$receipt.windowsBuild = [int]$os.BuildNumber
+$receipt.workflowCommit = $env:GITHUB_SHA
+$receipt.runAttempt = [int]$env:GITHUB_RUN_ATTEMPT
+$receipt.limitations = @('Disposable Windows Server VM without consumer UAC. Desktop Windows, physical hardware, pairing, reboot and automatic updates require separate tests.')
 $root = Join-Path $env:ProgramFiles 'BodeeGuard Cloud Child'
 $state = $root + '.InstallState'
 try {
@@ -19,10 +28,10 @@ try {
   if ((Get-Item $file).Length -ne $receipt.size -or (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $receipt.sha256) { throw 'Downloaded installer differs from exact build receipt' }
   Write-Host 'Verified exact public installer bytes.'
 
-  # Use a separate standard-user desktop. The hosted console belongs to the
-  # administrative runner; opening the app here models its Start-menu launch.
+  # The automatic scenario gives the synthetic standard user the VM console
+  # after wizard preflight. Only the production service may open the child app.
   # Do not patch product files, authentication, service or installation checks.
-  $testUser = 'bgaccept'
+  $testUser = if ($env:BG_PROFILE -eq 'spaced-profile-2025') { 'BG Learner' } else { 'bgaccept' }
   $testPassword = 'Bg!' + [Guid]::NewGuid().ToString('N') + 'a7'
   Write-Host "::add-mask::$testPassword"
   New-LocalUser -Name $testUser -Password (ConvertTo-SecureString $testPassword -AsPlainText -Force) -AccountNeverExpires | Out-Null
@@ -41,6 +50,8 @@ using System;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 public static class BgWindow {
+ [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
+ [DllImport("wtsapi32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool WTSConnectSessionW(uint userSession,uint consoleSession,string password,bool wait);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,IntPtr extra);
  public static void Click(int x,int y){SetCursorPos(x,y);mouse_event(2,0,0,0,IntPtr.Zero);mouse_event(4,0,0,0,IntPtr.Zero);}
@@ -101,9 +112,14 @@ public static class BgWindow {
     throw 'Could not establish standard-user desktop in disposable VM'
   }
   & cmdkey /delete:TERMSRV/127.0.0.2 | Out-Null
-  $launchAction=New-ScheduledTaskAction -Execute (Join-Path $root 'BodeeGuard Cloud Child.exe')
-  $launchPrincipal=New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$testUser" -LogonType Interactive -RunLevel Limited
-  Register-ScheduledTask -TaskName 'BodeeGuardAcceptanceOpenApp' -Action $launchAction -Principal $launchPrincipal -Force | Out-Null
+  $profile = (Get-CimInstance Win32_UserProfile -Filter "SID='$((Get-LocalUser -Name $testUser).SID.Value)'").LocalPath
+  if (!$profile -or ($env:BG_PROFILE -eq 'spaced-profile-2025' -and $profile -notmatch ' ')) { throw 'Unexpected standard-user profile path' }
+  $receipt.profileHasSpace = $profile.Contains(' ')
+  if (!$automatic) {
+    $launchAction=New-ScheduledTaskAction -Execute (Join-Path $root 'BodeeGuard Cloud Child.exe')
+    $launchPrincipal=New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$testUser" -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName 'BodeeGuardAcceptanceOpenApp' -Action $launchAction -Principal $launchPrincipal -Force | Out-Null
+  }
   Write-Host 'Standard-user desktop ready; beginning actual setup wizard.'
 
   # Check only BodeeGuard-created records on this disposable machine.
@@ -134,16 +150,29 @@ public static class BgWindow {
     $clicked=@()
     $opened=$false
     while (!$proc.HasExited -and $watch.Elapsed.TotalSeconds -lt 240) {
-      # Open the real installed app as this standard user, as from Start.
+      # Never supply a manual fallback in the automatic test.
       # Wait until the installer has activated its actual service and health phase.
       $activePath=Join-Path $state 'active.json'
       if (!$opened -and (Test-Path $activePath)) {
         try { $pending=Get-Content $activePath -Raw | ConvertFrom-Json } catch { $pending=$null }
         $pendingService=Get-Service BodeeGuardCloudGuardian -ErrorAction SilentlyContinue
         if ($pending -and $pending.phase -eq 'health-pending' -and $pendingService -and $pendingService.Status -eq 'Running') {
-          Start-ScheduledTask -TaskName 'BodeeGuardAcceptanceOpenApp'
+          if ($automatic) {
+            $console = [BgWindow]::WTSGetActiveConsoleSessionId()
+            if ($console -ne (Get-Process -Id $PID).SessionId -or $console -eq $desktopSession -or $console -eq 0) {
+              throw 'Expected the disposable installer runner at the VM console'
+            }
+            # Connect only the desktop just created for this disposable user.
+            # Authenticate in memory. The test user never receives admin rights.
+            if (![BgWindow]::WTSConnectSessionW($desktopSession, $console, $testPassword, $true)) {
+              throw "Disposable standard desktop connection failed ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+            }
+            Write-Host 'Waiting for the installed Guardian service to start the app without assistance.'
+          } else {
+            Start-ScheduledTask -TaskName 'BodeeGuardAcceptanceOpenApp'
+            Write-Host "$stage opened installed app in standard-user desktop."
+          }
           $opened=$true
-          Write-Host "$stage opened installed app in standard-user desktop."
         }
       }
       $window=[BgWindow]::SetupWindow($proc.Id)
@@ -175,6 +204,17 @@ public static class BgWindow {
     if ($health.challenge -ne $journal.healthId -or $health.manifestHash -ne $journal.candidateHash) { throw "$stage mismatched app health" }
     $app=Get-Process -Id $health.processId
     if ($app.Path -ne (Join-Path $root 'BodeeGuard Cloud Child.exe') -or $app.SessionId -ne $desktopSession) { throw "$stage wrong app/session" }
+    $running = Get-CimInstance Win32_Process -Filter "ProcessId=$($app.Id)"
+    if (!$opened -or (Invoke-CimMethod -InputObject $running -MethodName GetOwnerSid).Sid -ne (Get-LocalUser -Name $testUser).SID.Value) {
+      throw "$stage incorrect Windows user"
+    }
+    if ($automatic) {
+      $guardian = Get-CimInstance Win32_Service -Filter "Name='BodeeGuardCloudGuardian'"
+      if ([BgWindow]::WTSGetActiveConsoleSessionId() -ne $desktopSession -or
+          $running.ParentProcessId -ne $guardian.ProcessId -or $running.CommandLine -notmatch '(?:^|\s)--guardian-startup(?:\s|$)') {
+        throw 'The installed service did not open the healthy standard-user app on the active console'
+      }
+    }
     $windowsProductVersion=(Get-Item $app.Path).VersionInfo.ProductVersion
     if ($windowsProductVersion -ne $env:BG_VERSION -and $windowsProductVersion -ne ($env:BG_VERSION + '.0')) { throw "$stage wrong installed version: $windowsProductVersion" }
     $referencePath = Join-Path $state 'diagnostic-reference.json'
@@ -189,13 +229,19 @@ public static class BgWindow {
     Write-Host "$stage verified private machine records and a new setup diagnostic."
     $installedVersion=$env:BG_VERSION
     $entry=@{name=$stage;status='passed';installerExitCode=$proc.ExitCode;service='Running';applicationHealth='confirmed';standardUser=$true;launchMode='standard-user-start-menu';privateSetupRecords='verified';freshSetupDiagnostic=$true;installedVersion=$installedVersion;windowsProductVersion=$windowsProductVersion;buttons=$clicked;transactionId=$journal.id}
+    if ($automatic) { $entry.launchMode = 'guardian-automatic-console' }
+    $entry.verifiedUser = $true
+    $entry.seconds = [Math]::Round($watch.Elapsed.TotalSeconds,1)
     $receipt.checks+=$entry
     Write-Host "$stage installer committed and real app confirmed UI/storage/recovery health."
   }
   Invoke-Installer 'fresh-install'
+  if ($automatic) {
+    $receipt.status='passed'
+    return
+  }
   # This synthetic marker is not a child file; it verifies repair preserves
   # the standard user's profile. Never pair this disposable user to a family.
-  $profile=Join-Path 'C:\Users' $testUser
   $profileName=if ($env:BG_CHANNEL -eq 'test') { 'BodeeGuard-Cloud-Child-Validation' } else { 'BodeeGuard-Cloud-Child' }
   $marker=Join-Path $profile ("AppData\Roaming\" + $profileName + '\Acceptance\synthetic-draft.txt')
   New-Item -ItemType Directory -Path (Split-Path $marker) -Force | Out-Null
@@ -212,6 +258,7 @@ public static class BgWindow {
   Write-Host ('Acceptance failed: ' + $_.Exception.Message)
   throw
 } finally {
+  $receipt.checkedAt=(Get-Date).ToUniversalTime().ToString('o')
   # Preserve only machine-install diagnostics. No accounts, secrets or pairing codes.
   Get-Process | Where-Object { $_.ProcessName -like 'BodeeGuard*' } | Select-Object Id,ProcessName,SessionId,MainWindowTitle | ConvertTo-Json | Set-Content (Join-Path $out 'test-processes.json')
   if (Test-Path $state) {

@@ -20,7 +20,15 @@ permissions:
   contents: read
 jobs:
   installer:
-    runs-on: windows-2022
+    name: Install / ${{ matrix.profile }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: windows-2022, profile: standard-2022 }
+          - { image: windows-2025, profile: spaced-profile-2025 }
+          - { image: windows-2022, profile: automatic-2022 }
+    runs-on: ${{ matrix.image }}
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +37,7 @@ jobs:
       - name: Run the exact parent installer on a disposable Windows VM
         shell: powershell
         env:
+          BG_PROFILE: ${{ matrix.profile }}
           BG_CHANNEL: ${{ inputs.channel }}
           BG_VERSION: ${{ inputs.version }}
           BG_EXPECTED_SHA: ${{ inputs.sha256 }}
@@ -38,7 +47,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-installer-${{ inputs.channel }}-${{ inputs.version }}-${{ github.run_id }}
+          name: windows-installer-${{ inputs.channel }}-${{ inputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.profile }}
           path: acceptance-output/
           if-no-files-found: error
           retention-days: 30
