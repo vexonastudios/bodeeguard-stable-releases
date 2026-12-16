@@ -58,6 +58,33 @@ public static class BgWindow {
  public static void Click(int x,int y){SetCursorPos(x,y);mouse_event(2,0,0,0,IntPtr.Zero);mouse_event(4,0,0,0,IntPtr.Zero);}
  public delegate bool EnumProc(IntPtr h, IntPtr l);
  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb,IntPtr l);
+ [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent,EnumProc cb,IntPtr l);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,System.Text.StringBuilder s,int n);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr count,System.Text.StringBuilder s,uint flags,uint ms,out IntPtr result);
+ public static string SetupError(int pid, out IntPtr dialog) {
+   // Read only static labels from this setup process's visible modal dialog.
+   // Windows UI Automation can omit NSIS static controls.
+   var message = new System.Text.StringBuilder();
+   IntPtr match=IntPtr.Zero;
+   EnumWindows((h,l)=>{
+     uint owner; GetWindowThreadProcessId(h,out owner);
+     if(owner!=pid || !IsWindowVisible(h)) return true;
+     var body = new System.Text.StringBuilder();
+     EnumChildWindows(h,(child,unused)=>{
+       var kind=new System.Text.StringBuilder(64); GetClassName(child,kind,kind.Capacity);
+       if(kind.ToString()=="Static" && IsWindowVisible(child)) {
+         var text=new System.Text.StringBuilder(4096); IntPtr read;
+         SendMessageTimeout(child,13,(IntPtr)text.Capacity,text,2,1000,out read);
+         body.AppendLine(text.ToString());
+       }
+       return true;
+     },IntPtr.Zero);
+     if(body.ToString().Contains("Setup stopped while")){match=h;message.Append(body);return false;}
+     return true;
+   },IntPtr.Zero);
+   dialog=match;
+   return message.ToString();
+ }
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
@@ -153,9 +180,13 @@ public static class BgWindow {
   $script:previousSetupReport = $null
   function Invoke-Installer([string]$stage) {
     # GUI installer; /S is reserved for authentic signed automatic-update tickets.
+    $script:stageName = $stage
+    $script:stageStart = Get-Date
+    Write-Host "Starting $stage"
     $proc=Start-Process -FilePath $file -PassThru -WindowStyle Hidden
     $watch=[Diagnostics.Stopwatch]::StartNew()
     $clicked=@()
+    $readyButton=''
     $opened=$false
     $expectFailure = $stage -eq 'blocked-startup'
     $sawFailure = $false
@@ -185,15 +216,15 @@ public static class BgWindow {
         }
         $prefix = 'BG-' + $diagnostic.id.Replace('-','').Substring(0,12)
         Assert-BodeeGuardMachineRecord $referencePath
-        $controls = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,(New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$proc.Id)))
-        $message = @($controls | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Text -and $_.Current.Name -match 'Setup stopped while' } | ForEach-Object { $_.Current.Name }) -join ' '
-        $okay = @($controls | Where-Object { $_.Current.Name -eq 'OK' -and $_.Current.IsEnabled })
-        if ($message -and $okay.Count -eq 1) {
+        $dialog=[IntPtr]::Zero
+        $message=[BgWindow]::SetupError($proc.Id,[ref]$dialog)
+        if ($message -and $dialog -ne [IntPtr]::Zero) {
           if ($message -notmatch "Support reference: $prefix" -or $message -notmatch 'Error code: 1244' -or $message -notmatch 'standard Windows account') { throw 'Setup did not show usable 1244 guidance and matching support reference' }
           $script:previousSetupReport = $diagnostic.id
           $sawFailure = $true
           Write-Host 'Verified visible 1244 account guidance and matching support reference.'
-          $okay[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+          $okay=[BgWindow]::GetDlgItem($dialog,1)
+          if ($okay -eq [IntPtr]::Zero -or ![BgWindow]::PostMessage($dialog,0x111,[IntPtr]1,$okay)) { throw 'Could not dismiss verified setup error' }
         } elseif (++$dialogWatch -gt 24) { throw 'Expected 1244 dialog was missing' }
       }
       $window=[BgWindow]::SetupWindow($proc.Id)
@@ -201,7 +232,10 @@ public static class BgWindow {
         $next=[BgWindow]::GetDlgItem($window,1)
         if ($next -ne [IntPtr]::Zero -and [BgWindow]::IsWindowEnabled($next)) {
           $text=[BgWindow]::Text($next)
-          if ($text -match '(?i)next|install|finish|close') {
+          # Wait for a stable wizard page before pressing its button once.
+          if ($text -ne $readyButton) { $readyButton = $text }
+          elseif ($text -match '(?i)next|install|finish|close' -and $text -notin $clicked) {
+            Write-Host "$stage wizard action $text after $([int]$watch.Elapsed.TotalSeconds)s"
             $clicked+=$text
             [BgWindow]::PostMessage($window,0x111,[IntPtr]1,$next) | Out-Null
           }
@@ -268,7 +302,9 @@ public static class BgWindow {
   Set-Content -LiteralPath $marker -Value 'synthetic acceptance work; preserve during repair'
   $markerHash=(Get-FileHash $marker).Hash
   # No enrolled/locked child exists. Stop only this disposable app before repair.
-  Get-Process -Name 'BodeeGuard Cloud Child' -ErrorAction SilentlyContinue | Stop-Process -Force
+  $closing = @(Get-Process -Name 'BodeeGuard Cloud Child' -ErrorAction SilentlyContinue)
+  $closing | Stop-Process -Force
+  foreach ($app in $closing) { if (!$app.WaitForExit(15000)) { throw 'Test app did not exit before repair' } }
   Invoke-Installer 'same-version-repair'
   if ((Get-FileHash $marker).Hash -ne $markerHash) { throw 'Repair changed synthetic saved work' }
   $receipt.checks+=@{name='repair-preserves-synthetic-work';status='passed'}
@@ -276,6 +312,25 @@ public static class BgWindow {
 } catch {
   $receipt.error=$_.Exception.Message
   Write-Host ('Acceptance failed: ' + $_.Exception.Message)
+  # Retain only bounded crash fields. Never upload a memory dump, raw event,
+  # account, command line or path from the test desktop.
+  if (Get-Variable stageStart -Scope Script -ErrorAction SilentlyContinue) {
+    $receipt.failedStage = $script:stageName
+    Start-Sleep -Seconds 3
+    $events = Get-WinEvent -FilterHashtable @{ LogName='Application'; Id=1000; StartTime=$script:stageStart } -MaxEvents 12 -ErrorAction SilentlyContinue
+    foreach ($event in $events) {
+      $fields = @{}
+      foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) {
+        if ($field.Name -in @('AppName','ModuleName','ModuleVersion','ExceptionCode','FaultingOffset') -and
+            $field.InnerText -match '^[a-zA-Z0-9 ._-]{1,120}$') { $fields[$field.Name]=$field.InnerText }
+      }
+      if ($fields.AppName -like 'BodeeGuard*.exe') {
+        $receipt.crash = $fields
+        Write-Host ('Windows crash summary ' + ($fields | ConvertTo-Json -Compress))
+        break
+      }
+    }
+  }
   throw
 } finally {
   $receipt.checkedAt=(Get-Date).ToUniversalTime().ToString('o')
