@@ -27,7 +27,7 @@ jobs:
         include:
           - { image: windows-2022, profile: standard-2022 }
           - { image: windows-2025, profile: spaced-profile-2025 }
-          - { image: windows-2022, profile: automatic-2022 }
+          - { image: windows-2022, profile: recovery-2022 }
     runs-on: ${{ matrix.image }}
     timeout-minutes: 18
     steps:

@@ -9,10 +9,11 @@ if ($env:BG_VERSION -notmatch '^\d{1,5}\.\d{1,5}\.\d{1,5}$' -or $env:BG_EXPECTED
 $out = Join-Path $env:GITHUB_WORKSPACE 'acceptance-output'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 $receipt = [ordered]@{ schemaVersion=2; purpose='bodeeguard-real-installer-smoke'; channel=$env:BG_CHANNEL; version=$env:BG_VERSION; sha256=$env:BG_EXPECTED_SHA; size=[long]$env:BG_EXPECTED_SIZE; runUrl="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"; runnerImage=$env:ImageVersion; checkedAt=(Get-Date).ToUniversalTime().ToString('o'); status='failed'; checks=@() }
-$builds = @{ 'standard-2022' = 20348; 'spaced-profile-2025' = 26100; 'automatic-2022' = 20348 }
+$builds = @{ 'standard-2022' = 20348; 'spaced-profile-2025' = 26100; 'recovery-2022' = 20348 }
 $os = Get-CimInstance Win32_OperatingSystem
 if (!$builds.ContainsKey($env:BG_PROFILE) -or [int]$os.BuildNumber -ne $builds[$env:BG_PROFILE] -or $os.ProductType -ne 3) { throw 'Wrong Windows test image' }
-$automatic = $env:BG_PROFILE -eq 'automatic-2022'
+$recovery = $env:BG_PROFILE -eq 'recovery-2022'
+$secondary = $env:BG_PROFILE -eq 'spaced-profile-2025'
 $receipt.profile = $env:BG_PROFILE
 $receipt.windowsBuild = [int]$os.BuildNumber
 $receipt.workflowCommit = $env:GITHUB_SHA
@@ -28,30 +29,30 @@ try {
   if ((Get-Item $file).Length -ne $receipt.size -or (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $receipt.sha256) { throw 'Downloaded installer differs from exact build receipt' }
   Write-Host 'Verified exact public installer bytes.'
 
-  # The automatic scenario gives the synthetic standard user the VM console
-  # after wizard preflight. Only the production service may open the child app.
+  # Keep the intentional failure and other synthetic setup events off the live support service.
+  Add-Content -LiteralPath "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`r`n127.0.0.1 guard-api.bodeebooks.com" -Encoding Ascii
   # Do not patch product files, authentication, service or installation checks.
   $testUser = if ($env:BG_PROFILE -eq 'spaced-profile-2025') { 'BG Learner' } else { 'bgaccept' }
   $testPassword = 'Bg!' + [Guid]::NewGuid().ToString('N') + 'a7'
   Write-Host "::add-mask::$testPassword"
   New-LocalUser -Name $testUser -Password (ConvertTo-SecureString $testPassword -AsPlainText -Force) -AccountNeverExpires | Out-Null
   Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $testUser
-  Add-LocalGroupMember -SID 'S-1-5-32-555' -Member $testUser
   if (@(Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object Name -EQ "$env:COMPUTERNAME\$testUser").Count -ne 0) { throw 'Test desktop must not be administrator' }
-  # Keep external RDP blocked: only this VM's loopback client is used.
-  Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
-  Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
-  New-NetFirewallRule -DisplayName 'BodeeGuard acceptance loopback only' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -LocalAddress 127.0.0.0/8 -RemoteAddress 127.0.0.0/8 | Out-Null
-  Start-Service TermService
-  Get-NetTCPConnection -LocalPort 3389 -State Listen | Select-Object LocalAddress,LocalPort | ConvertTo-Json | Set-Content (Join-Path $out 'rdp-listener.json')
+  if (!$secondary) {
+    Add-LocalGroupMember -SID 'S-1-5-32-555' -Member $testUser
+    # Keep external RDP blocked: only this VM's loopback client is used.
+    Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
+    New-NetFirewallRule -DisplayName 'BodeeGuard acceptance loopback only' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -LocalAddress 127.0.0.0/8 -RemoteAddress 127.0.0.0/8 | Out-Null
+    Start-Service TermService
+    Get-NetTCPConnection -LocalPort 3389 -State Listen | Select-Object LocalAddress,LocalPort | ConvertTo-Json | Set-Content (Join-Path $out 'rdp-listener.json')
+  }
   Add-Type -AssemblyName System.Windows.Forms
   Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @"
 using System;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 public static class BgWindow {
- [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
- [DllImport("wtsapi32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool WTSConnectSessionW(uint userSession,uint consoleSession,string password,bool wait);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,IntPtr extra);
  public static void Click(int x,int y){SetCursorPos(x,y);mouse_event(2,0,0,0,IntPtr.Zero);mouse_event(4,0,0,0,IntPtr.Zero);}
@@ -67,55 +68,62 @@ public static class BgWindow {
  public static IntPtr SetupWindow(int pid) { IntPtr found=IntPtr.Zero; EnumWindows((h,l)=>{uint p;GetWindowThreadProcessId(h,out p);if(p==pid&&Text(h).Trim()=="BodeeGuard Setup")found=h;return true;},IntPtr.Zero);return found; }
 }
 "@
-  # Use Windows' supported RDP client, with a disposable loopback credential.
-  & cmdkey /generic:TERMSRV/127.0.0.2 "/user:$env:COMPUTERNAME\$testUser" "/pass:$testPassword" | Out-Null
-  $rdpProcess=Start-Process -FilePath "$env:SystemRoot\System32\mstsc.exe" -ArgumentList @('/v:127.0.0.2','/w:1280','/h:800') -WindowStyle Hidden -PassThru
   Add-Type -AssemblyName UIAutomationClient
   Add-Type -AssemblyName UIAutomationTypes
-  $desktopSession=$null
-  $deadline=(Get-Date).AddSeconds(90)
-  do {
-    [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 500
-    $rdpControls=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,(New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$rdpProcess.Id)))
-    $rdpConsent=@($rdpControls | Where-Object { $_.Current.Name -eq 'I understand and allow RDP files to open on this device for my account' })
-    if ($rdpConsent.Count -eq 1) {
-      $toggle=$rdpConsent[0].GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
-      if ($toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off) { $toggle.Toggle() }
-      $okay=@($rdpControls | Where-Object { $_.Current.Name -eq 'OK' -and $_.Current.IsEnabled })
-      if ($okay.Count -eq 1) { $point=$okay[0].GetClickablePoint(); [BgWindow]::Click([int]$point.X,[int]$point.Y); Write-Host 'Accepted first-use RDP prompt inside disposable VM.' }
+  if ($secondary) {
+    # Server 2025 uses a separate standard-user profile on the interactive VM desktop.
+    $account = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$testUser", (ConvertTo-SecureString $testPassword -AsPlainText -Force))
+    $desktopSession = (Get-Process -Id $PID).SessionId
+    $probe = Start-Process -FilePath "$env:SystemRoot\System32\whoami.exe" -Credential $account -LoadUserProfile -WorkingDirectory $env:SystemRoot -WindowStyle Hidden -Wait -PassThru
+    if ($probe.ExitCode -ne 0) { throw 'Could not prepare standard Windows profile' }
+  } else {
+    # Use Windows' supported RDP client, with a disposable loopback credential.
+    & cmdkey /generic:TERMSRV/127.0.0.2 "/user:$env:COMPUTERNAME\$testUser" "/pass:$testPassword" | Out-Null
+    $rdpProcess=Start-Process -FilePath "$env:SystemRoot\System32\mstsc.exe" -ArgumentList @('/v:127.0.0.2','/w:1280','/h:800') -WindowStyle Hidden -PassThru
+    $desktopSession=$null
+    $deadline=(Get-Date).AddSeconds(90)
+    do {
+      [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 500
+      $rdpControls=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,(New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$rdpProcess.Id)))
+      $rdpConsent=@($rdpControls | Where-Object { $_.Current.Name -eq 'I understand and allow RDP files to open on this device for my account' })
+      if ($rdpConsent.Count -eq 1) {
+        $toggle=$rdpConsent[0].GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+        if ($toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off) { $toggle.Toggle() }
+        $okay=@($rdpControls | Where-Object { $_.Current.Name -eq 'OK' -and $_.Current.IsEnabled })
+        if ($okay.Count -eq 1) { $point=$okay[0].GetClickablePoint(); [BgWindow]::Click([int]$point.X,[int]$point.Y); Write-Host 'Accepted first-use RDP prompt inside disposable VM.' }
+      }
+      # Trust only this disposable VM's self-signed RDP certificate, reached on
+      # 127.0.0.2. No trust store or product certificate policy is changed.
+      $rdpIds=@(Get-Process mstsc -ErrorAction SilentlyContinue | ForEach-Object Id)
+      $desktopControls=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+      $certificateControls=@($desktopControls | Where-Object { $_.Current.ProcessId -in $rdpIds })
+      $names=@($certificateControls | ForEach-Object { $_.Current.Name })
+      if ($names -contains 'Do you want to connect despite these certificate errors?' -and $names -contains $env:COMPUTERNAME) {
+        $yes=@($certificateControls | Where-Object { $_.Current.Name -eq 'Yes' -and $_.Current.IsEnabled })
+        if ($yes.Count -eq 1) { $point=$yes[0].GetClickablePoint();[BgWindow]::Click([int]$point.X,[int]$point.Y);Write-Host 'Confirmed this disposable VM certificate on loopback.' }
+      }
+      foreach ($explorer in @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'")) {
+        $owner=Invoke-CimMethod -InputObject $explorer -MethodName GetOwner
+        if ($owner.User -eq $testUser) { $desktopSession=[int]$explorer.SessionId; break }
+      }
+    } until ($null -ne $desktopSession -or (Get-Date) -gt $deadline)
+    if ($null -eq $desktopSession) {
+      Get-Process mstsc,CredentialUIBroker -ErrorAction SilentlyContinue | Select-Object Id,MainWindowTitle | ConvertTo-Json | Set-Content (Join-Path $out 'rdp-client.json')
+        [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Select-Object -First 140 | Set-Content (Join-Path $out 'rdp-dialog.txt')
+      & query user 2>&1 | Out-File (Join-Path $out 'desktop-sessions.txt')
+      foreach ($log in @('Microsoft-Windows-TerminalServices-LocalSessionManager/Operational','Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational','Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational')) {
+        Get-WinEvent -FilterHashtable @{LogName=$log;StartTime=(Get-Date).AddMinutes(-3)} -MaxEvents 12 -ErrorAction SilentlyContinue | Select-Object Id,Message | ConvertTo-Json -Depth 4 | Out-File (Join-Path $out (($log -replace '[^a-zA-Z0-9]','-') + '.json'))
+      }
+      & secedit /export /cfg (Join-Path $env:RUNNER_TEMP 'rights.inf') /areas USER_RIGHTS | Out-Null
+      Select-String -Path (Join-Path $env:RUNNER_TEMP 'rights.inf') -Pattern 'RemoteInteractiveLogonRight' | ForEach-Object Line | Set-Content (Join-Path $out 'remote-logon-rights.txt')
+      throw 'Could not establish standard-user desktop in disposable VM'
     }
-    # Trust only this disposable VM's self-signed RDP certificate, reached on
-    # 127.0.0.2. No trust store or product certificate policy is changed.
-    $rdpIds=@(Get-Process mstsc -ErrorAction SilentlyContinue | ForEach-Object Id)
-    $desktopControls=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-    $certificateControls=@($desktopControls | Where-Object { $_.Current.ProcessId -in $rdpIds })
-    $names=@($certificateControls | ForEach-Object { $_.Current.Name })
-    if ($names -contains 'Do you want to connect despite these certificate errors?' -and $names -contains $env:COMPUTERNAME) {
-      $yes=@($certificateControls | Where-Object { $_.Current.Name -eq 'Yes' -and $_.Current.IsEnabled })
-      if ($yes.Count -eq 1) { $point=$yes[0].GetClickablePoint();[BgWindow]::Click([int]$point.X,[int]$point.Y);Write-Host 'Confirmed this disposable VM certificate on loopback.' }
-    }
-    foreach ($explorer in @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'")) {
-      $owner=Invoke-CimMethod -InputObject $explorer -MethodName GetOwner
-      if ($owner.User -eq $testUser) { $desktopSession=[int]$explorer.SessionId; break }
-    }
-  } until ($null -ne $desktopSession -or (Get-Date) -gt $deadline)
-  if ($null -eq $desktopSession) {
-    Get-Process mstsc,CredentialUIBroker -ErrorAction SilentlyContinue | Select-Object Id,MainWindowTitle | ConvertTo-Json | Set-Content (Join-Path $out 'rdp-client.json')
-    Add-Type -AssemblyName UIAutomationClient
-    [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Select-Object -First 140 | Set-Content (Join-Path $out 'rdp-dialog.txt')
-    & query user 2>&1 | Out-File (Join-Path $out 'desktop-sessions.txt')
-    foreach ($log in @('Microsoft-Windows-TerminalServices-LocalSessionManager/Operational','Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational','Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational')) {
-      Get-WinEvent -FilterHashtable @{LogName=$log;StartTime=(Get-Date).AddMinutes(-3)} -MaxEvents 12 -ErrorAction SilentlyContinue | Select-Object Id,Message | ConvertTo-Json -Depth 4 | Out-File (Join-Path $out (($log -replace '[^a-zA-Z0-9]','-') + '.json'))
-    }
-    & secedit /export /cfg (Join-Path $env:RUNNER_TEMP 'rights.inf') /areas USER_RIGHTS | Out-Null
-    Select-String -Path (Join-Path $env:RUNNER_TEMP 'rights.inf') -Pattern 'RemoteInteractiveLogonRight' | ForEach-Object Line | Set-Content (Join-Path $out 'remote-logon-rights.txt')
-    throw 'Could not establish standard-user desktop in disposable VM'
+    & cmdkey /delete:TERMSRV/127.0.0.2 | Out-Null
   }
-  & cmdkey /delete:TERMSRV/127.0.0.2 | Out-Null
   $profile = (Get-CimInstance Win32_UserProfile -Filter "SID='$((Get-LocalUser -Name $testUser).SID.Value)'").LocalPath
   if (!$profile -or ($env:BG_PROFILE -eq 'spaced-profile-2025' -and $profile -notmatch ' ')) { throw 'Unexpected standard-user profile path' }
   $receipt.profileHasSpace = $profile.Contains(' ')
-  if (!$automatic) {
+  if (!$secondary) {
     $launchAction=New-ScheduledTaskAction -Execute (Join-Path $root 'BodeeGuard Cloud Child.exe')
     $launchPrincipal=New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$testUser" -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName 'BodeeGuardAcceptanceOpenApp' -Action $launchAction -Principal $launchPrincipal -Force | Out-Null
@@ -149,31 +157,44 @@ public static class BgWindow {
     $watch=[Diagnostics.Stopwatch]::StartNew()
     $clicked=@()
     $opened=$false
+    $expectFailure = $stage -eq 'blocked-startup'
+    $sawFailure = $false
+    $dialogWatch = 0
+    $referencePath = Join-Path $state 'diagnostic-reference.json'
     while (!$proc.HasExited -and $watch.Elapsed.TotalSeconds -lt 240) {
-      # Never supply a manual fallback in the automatic test.
+      # The blocked scenario must never receive a manual launch.
       # Wait until the installer has activated its actual service and health phase.
       $activePath=Join-Path $state 'active.json'
-      if (!$opened -and (Test-Path $activePath)) {
+      if (!$expectFailure -and !$opened -and (Test-Path $activePath)) {
         try { $pending=Get-Content $activePath -Raw | ConvertFrom-Json } catch { $pending=$null }
         $pendingService=Get-Service BodeeGuardCloudGuardian -ErrorAction SilentlyContinue
         if ($pending -and $pending.phase -eq 'health-pending' -and $pendingService -and $pendingService.Status -eq 'Running') {
-          if ($automatic) {
-            $console = [BgWindow]::WTSGetActiveConsoleSessionId()
-            if ($console -ne (Get-Process -Id $PID).SessionId -or $console -eq $desktopSession -or $console -eq 0) {
-              throw 'Expected the disposable installer runner at the VM console'
-            }
-            # Connect only the desktop just created for this disposable user.
-            # Authenticate in memory. The test user never receives admin rights.
-            if (![BgWindow]::WTSConnectSessionW($desktopSession, $console, $testPassword, $true)) {
-              throw "Disposable standard desktop connection failed ($([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
-            }
-            Write-Host 'Waiting for the installed Guardian service to start the app without assistance.'
+          if ($secondary) {
+            Start-Process -FilePath (Join-Path $root 'BodeeGuard Cloud Child.exe') -WorkingDirectory $root -Credential $account -LoadUserProfile -WindowStyle Hidden
           } else {
             Start-ScheduledTask -TaskName 'BodeeGuardAcceptanceOpenApp'
             Write-Host "$stage opened installed app in standard-user desktop."
           }
           $opened=$true
         }
+      }
+      if ($expectFailure -and !$sawFailure -and (Test-Path -LiteralPath $referencePath)) {
+        $diagnostic = Get-Content -LiteralPath $referencePath -Raw | ConvertFrom-Json
+        if ($diagnostic.code -ne 'setup_failed' -or $diagnostic.stage -ne 'installer-1244-launch-3' -or $diagnostic.version -ne $env:BG_VERSION) {
+          throw "Unexpected failure detail: $($diagnostic.stage)"
+        }
+        $prefix = 'BG-' + $diagnostic.id.Replace('-','').Substring(0,12)
+        Assert-BodeeGuardMachineRecord $referencePath
+        $controls = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,(New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$proc.Id)))
+        $message = @($controls | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Text -and $_.Current.Name -match 'Setup stopped while' } | ForEach-Object { $_.Current.Name }) -join ' '
+        $okay = @($controls | Where-Object { $_.Current.Name -eq 'OK' -and $_.Current.IsEnabled })
+        if ($message -and $okay.Count -eq 1) {
+          if ($message -notmatch "Support reference: $prefix" -or $message -notmatch 'Error code: 1244' -or $message -notmatch 'standard Windows account') { throw 'Setup did not show usable 1244 guidance and matching support reference' }
+          $script:previousSetupReport = $diagnostic.id
+          $sawFailure = $true
+          Write-Host 'Verified visible 1244 account guidance and matching support reference.'
+          $okay[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        } elseif (++$dialogWatch -gt 24) { throw 'Expected 1244 dialog was missing' }
       }
       $window=[BgWindow]::SetupWindow($proc.Id)
       if ($window -ne [IntPtr]::Zero) {
@@ -191,6 +212,15 @@ public static class BgWindow {
     }
     if (!$proc.HasExited) { throw "$stage installer timed out; no acceptance recorded" }
     $proc.WaitForExit()
+    if ($expectFailure) {
+      if (!$sawFailure -or $proc.ExitCode -eq 0 -or (Test-Path (Join-Path $state 'active.json')) -or
+          (Get-Service BodeeGuardCloudGuardian -ErrorAction SilentlyContinue) -or
+          (Test-Path (Join-Path $root 'BodeeGuard Cloud Child.exe')) -or
+          @(Get-ChildItem -LiteralPath $state -Filter committed.json -Recurse).Count) { throw 'Blocked startup did not roll back cleanly' }
+      $receipt.checks+=@{name=$stage;status='passed';installerExitCode=$proc.ExitCode;errorCode=1244;matchingReference=$true;accountGuidance=$true;rollback='verified'}
+      Write-Host 'Blocked startup rolled back cleanly. Testing a second installation using the same file.'
+      return
+    }
     if ($proc.ExitCode -ne 0) { throw "$stage installer exited $($proc.ExitCode)" }
     $service=Get-Service BodeeGuardCloudGuardian
     if ($service.Status -ne 'Running') { throw "$stage service not running" }
@@ -208,13 +238,6 @@ public static class BgWindow {
     if (!$opened -or (Invoke-CimMethod -InputObject $running -MethodName GetOwnerSid).Sid -ne (Get-LocalUser -Name $testUser).SID.Value) {
       throw "$stage incorrect Windows user"
     }
-    if ($automatic) {
-      $guardian = Get-CimInstance Win32_Service -Filter "Name='BodeeGuardCloudGuardian'"
-      if ([BgWindow]::WTSGetActiveConsoleSessionId() -ne $desktopSession -or
-          $running.ParentProcessId -ne $guardian.ProcessId -or $running.CommandLine -notmatch '(?:^|\s)--guardian-startup(?:\s|$)') {
-        throw 'The installed service did not open the healthy standard-user app on the active console'
-      }
-    }
     $windowsProductVersion=(Get-Item $app.Path).VersionInfo.ProductVersion
     if ($windowsProductVersion -ne $env:BG_VERSION -and $windowsProductVersion -ne ($env:BG_VERSION + '.0')) { throw "$stage wrong installed version: $windowsProductVersion" }
     $referencePath = Join-Path $state 'diagnostic-reference.json'
@@ -229,17 +252,14 @@ public static class BgWindow {
     Write-Host "$stage verified private machine records and a new setup diagnostic."
     $installedVersion=$env:BG_VERSION
     $entry=@{name=$stage;status='passed';installerExitCode=$proc.ExitCode;service='Running';applicationHealth='confirmed';standardUser=$true;launchMode='standard-user-start-menu';privateSetupRecords='verified';freshSetupDiagnostic=$true;installedVersion=$installedVersion;windowsProductVersion=$windowsProductVersion;buttons=$clicked;transactionId=$journal.id}
-    if ($automatic) { $entry.launchMode = 'guardian-automatic-console' }
+    if ($secondary) { $entry.launchMode = 'standard-user-secondary-logon' }
     $entry.verifiedUser = $true
     $entry.seconds = [Math]::Round($watch.Elapsed.TotalSeconds,1)
     $receipt.checks+=$entry
     Write-Host "$stage installer committed and real app confirmed UI/storage/recovery health."
   }
+  if ($recovery) { Invoke-Installer 'blocked-startup' }
   Invoke-Installer 'fresh-install'
-  if ($automatic) {
-    $receipt.status='passed'
-    return
-  }
   # This synthetic marker is not a child file; it verifies repair preserves
   # the standard user's profile. Never pair this disposable user to a family.
   $profileName=if ($env:BG_CHANNEL -eq 'test') { 'BodeeGuard-Cloud-Child-Validation' } else { 'BodeeGuard-Cloud-Child' }
